@@ -1,416 +1,374 @@
-#include <iostream>
-#include <cstdlib>
-#include <ctime>
-#include <vector>
 #include <algorithm>
-#include <climits>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
-#include <cstring>
-#include <queue>
-
-using namespace std;
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
 
 namespace hex {
 
 constexpr int kBoardSize = 11;
-constexpr int kExpansionThreshold = 60;
+constexpr int kCellCount = kBoardSize * kBoardSize;
+constexpr int kDefaultTimeMs = 900;
+constexpr std::size_t kMaxNodes = 150000;
 constexpr double kExploration = 0.6;
-constexpr double kTimeLimit = 0.96;
 
+using Clock = std::chrono::steady_clock;
+
+enum class Color : std::uint8_t { Empty, Red, Blue };
+
+Color other(Color side) {
+    return side == Color::Red ? Color::Blue : Color::Red;
+}
 
 struct Position {
     int x, y;
+
+    bool operator==(Position rhs) const { return x == rhs.x && y == rhs.y; }
+    bool inBounds() const {
+        return x >= 0 && x < kBoardSize && y >= 0 && y < kBoardSize;
+    }
 };
+
+constexpr Position kNoMove{-1, -1};
+constexpr Position kOpening{1, 2};
+
+class Board {
+public:
+    using Cells = std::array<std::array<Color, kBoardSize>, kBoardSize>;
+    using Moves = std::array<Position, kCellCount>;
+
+    Color toMove() const { return toMove_; }
+    Color winner() const { return winner_; }
+    Color at(Position move) const { return cells_[move.x][move.y]; }
+    const Cells& cells() const { return cells_; }
+
+    bool play(Position move) {
+        if (winner_ != Color::Empty || !move.inBounds() || at(move) != Color::Empty)
+            return false;
+
+        cells_[move.x][move.y] = toMove_;
+        history_[ply_++] = static_cast<std::uint8_t>(move.x * kBoardSize + move.y);
+        if (ply_ >= 2 * kBoardSize - 1 && connected(cells_, toMove_))
+            winner_ = toMove_;
+        toMove_ = other(toMove_);
+        return true;
+    }
+
+    bool undo() {
+        if (ply_ == 0) return false;
+        const int cell = history_[--ply_];
+        cells_[cell / kBoardSize][cell % kBoardSize] = Color::Empty;
+        toMove_ = other(toMove_);
+        winner_ = Color::Empty;  // Every legal move starts from a live board.
+        return true;
+    }
+
+    std::uint64_t hash() const {
+        std::uint64_t value = 14695981039346656037ULL;
+        for (const auto& row : cells_)
+            for (Color stone : row)
+                value = (value ^ static_cast<unsigned>(stone)) * 1099511628211ULL;
+        return (value ^ static_cast<unsigned>(toMove_)) * 1099511628211ULL;
+    }
+
+    int legalMoves(Moves& moves) const {
+        if (winner_ != Color::Empty) return 0;
+        int count = 0;
+        for (int x = 0; x < kBoardSize; ++x)
+            for (int y = 0; y < kBoardSize; ++y)
+                if (cells_[x][y] == Color::Empty) moves[count++] = {x, y};
+        return count;
+    }
+
+    static bool connected(const Cells& cells, Color side) {
+        if (side == Color::Empty) return false;
+        constexpr Position directions[] = {{-1, 0}, {-1, 1}, {0, 1},
+                                           {1, 0}, {1, -1}, {0, -1}};
+        std::array<std::array<bool, kBoardSize>, kBoardSize> seen{};
+        Moves stack;
+        int size = 0;
+        for (int i = 0; i < kBoardSize; ++i) {
+            const Position edge = side == Color::Red ? Position{0, i} : Position{i, 0};
+            if (cells[edge.x][edge.y] == side) {
+                seen[edge.x][edge.y] = true;
+                stack[size++] = edge;
+            }
+        }
+        while (size > 0) {
+            const auto cell = stack[--size];
+            if ((side == Color::Red ? cell.x : cell.y) == kBoardSize - 1) return true;
+            for (const auto offset : directions) {
+                const Position next{cell.x + offset.x, cell.y + offset.y};
+                if (next.inBounds() && !seen[next.x][next.y] && cells[next.x][next.y] == side) {
+                    seen[next.x][next.y] = true;
+                    stack[size++] = next;
+                }
+            }
+        }
+        return false;
+    }
+
+private:
+    Cells cells_{};
+    std::array<std::uint8_t, kCellCount> history_{};
+    int ply_ = 0;
+    Color toMove_ = Color::Red;
+    Color winner_ = Color::Empty;
+};
+
+struct SearchOptions {
+    std::uint32_t seed = static_cast<std::uint32_t>(Clock::now().time_since_epoch().count());
+    std::uint64_t simulations = std::numeric_limits<std::uint64_t>::max();
+    Clock::time_point deadline = Clock::time_point::max();
+};
+
+struct SearchResult {
+    Position move = kNoMove;
+    std::uint64_t simulations = 0;
+    std::uint64_t rolloutMoves = 0;
+    std::size_t nodes = 0;
+};
+
+struct MCTNode {
+    Board board;
+    Position move = kNoMove;
+    std::uint64_t visits = 0;
+    std::uint64_t rootWins = 0;
+    std::vector<Position> unexpanded;
+    std::vector<std::unique_ptr<MCTNode>> children;
+};
+
+class MctsSearch {
+public:
+    explicit MctsSearch(SearchOptions options) : options_(options), random_(options.seed) {}
+
+    SearchResult run(const Board& board) {
+        SearchResult result;
+        Board::Moves legal;
+        if (board.legalMoves(legal) == 0) return result;
+
+        result.move = legal[0];
+        result.nodes = 1;
+        MCTNode root;
+        root.board = board;
+        const Color rootSide = board.toMove();
+
+        while (root.visits < options_.simulations && result.nodes < kMaxNodes &&
+               Clock::now() < options_.deadline) {
+            simulate(root, rootSide, result);
+        }
+        result.simulations = root.visits;
+        const MCTNode* best = nullptr;
+        for (const auto& child : root.children)
+            if (!best || child->visits > best->visits) best = child.get();
+        if (best) result.move = best->move;
+        return result;
+    }
+
+    static MCTNode& selectChild(MCTNode& parent, Color rootSide) {
+        const bool rootTurn = parent.board.toMove() == rootSide;
+        const double logVisits = std::log(static_cast<double>(parent.visits));
+        MCTNode* best = nullptr;
+        double bestScore = -std::numeric_limits<double>::infinity();
+        for (const auto& child : parent.children) {
+            const double q = static_cast<double>(child->rootWins) / child->visits;
+            const double score = (rootTurn ? q : 1.0 - q) +
+                                 kExploration * std::sqrt(logVisits / child->visits);
+            if (score > bestScore) {
+                best = child.get();
+                bestScore = score;
+            }
+        }
+        return *best;
+    }
+
+    Color rollout(const Board& board, std::uint64_t& rolloutMoves) {
+        if (board.winner() != Color::Empty) return board.winner();
+
+        auto cells = board.cells();
+        Board::Moves legal;
+        int count = board.legalMoves(legal);
+        rolloutMoves += count;
+        Color turn = board.toMove();
+        // A connection survives every later placement, so filling the board
+        // gives the same winner as stopping this random sequence at its first win.
+        while (count > 0) {
+            const Position move = drawMove(legal, count);
+            cells[move.x][move.y] = turn;
+            turn = other(turn);
+        }
+        return Board::connected(cells, Color::Red) ? Color::Red : Color::Blue;
+    }
+
+private:
+    template <typename Moves>
+    Position drawMove(Moves& moves, int& count) {
+        const int index = std::uniform_int_distribution<int>(0, count - 1)(random_);
+        const Position move = moves[index];
+        moves[index] = moves[--count];
+        return move;
+    }
+
+    MCTNode& expand(MCTNode& node) {
+        auto child = std::make_unique<MCTNode>();
+        child->board = node.board;
+        int count = static_cast<int>(node.unexpanded.size());
+        child->move = drawMove(node.unexpanded, count);
+        node.unexpanded.pop_back();
+        child->board.play(child->move);
+        node.children.push_back(std::move(child));
+        return *node.children.back();
+    }
+
+    void simulate(MCTNode& root, Color rootSide, SearchResult& result) {
+        std::array<MCTNode*, kCellCount + 1> path;
+        int length = 0;
+        MCTNode* node = &root;
+        path[length++] = node;
+        while (node->board.winner() == Color::Empty) {
+            if (node->children.empty()) {
+                Board::Moves legal;
+                const int count = node->board.legalMoves(legal);
+                if (count == 0) break;
+                node->unexpanded.assign(legal.begin(), legal.begin() + count);
+            }
+            if (!node->unexpanded.empty()) {
+                node = &expand(*node);
+                path[length++] = node;
+                ++result.nodes;
+                break;
+            }
+            node = &selectChild(*node, rootSide);
+            path[length++] = node;
+        }
+
+        const bool rootWon = rollout(node->board, result.rolloutMoves) == rootSide;
+        while (length > 0) {
+            auto& visited = *path[--length];
+            ++visited.visits;
+            visited.rootWins += rootWon;
+        }
+    }
+
+    SearchOptions options_;
+    std::mt19937 random_;
+};
+
+struct History {
+    Board board;
+    Color botSide = Color::Empty;
+};
+
+bool readHistory(std::istream& input, History& history) {
+    int round;
+    Position move;
+    if (!(input >> round >> move.x >> move.y) || round < 1 || round > kCellCount / 2 + 1)
+        return false;
+
+    history.botSide = move == kNoMove ? Color::Red : Color::Blue;
+    if (history.botSide == Color::Red && round == 1) return true;
+    if (history.botSide == Color::Blue &&
+        (!(move == kOpening) || !history.board.play(move))) return false;
+
+    for (int i = 1; i < 2 * round - 1; ++i) {
+        if (!(input >> move.x >> move.y)) return false;
+        if (i == 1 && history.botSide == Color::Red && !(move == kOpening)) return false;
+        if (!history.board.play(move)) return false;
+    }
+    return history.board.toMove() == history.botSide;
+}
 
 class Bot {
 public:
-    int run();
+    int run(int argc, char** argv) {
+        const auto start = Clock::now();
+        SearchOptions options;
+        int timeMs = kDefaultTimeMs;
+        bool timeGiven = false;
+        bool simulationsGiven = false;
+        bool stats = false;
+
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--stats") {
+                stats = true;
+                continue;
+            }
+            std::uint64_t value;
+            if (++i == argc || !readNumber(argv[i], value)) return usage();
+            if (arg == "--seed" && value <= std::numeric_limits<std::uint32_t>::max()) {
+                options.seed = static_cast<std::uint32_t>(value);
+            } else if (arg == "--simulations") {
+                options.simulations = value;
+                simulationsGiven = true;
+            } else if (arg == "--time-ms" && value <= std::numeric_limits<int>::max()) {
+                timeMs = static_cast<int>(value);
+                timeGiven = true;
+            } else {
+                return usage();
+            }
+        }
+        if (timeGiven || !simulationsGiven)
+            options.deadline = start + std::chrono::milliseconds(timeMs);
+
+#ifndef _BOTZONE_ONLINE
+        if (!std::freopen("in.txt", "r", stdin) || !std::freopen("out.txt", "w", stdout))
+            return 1;
+#endif
+
+        History history;
+        if (!readHistory(std::cin, history)) return 1;
+
+        SearchResult result;
+        if (history.botSide == Color::Red && history.board.at(kOpening) == Color::Empty) {
+            result.move = kOpening;
+        } else {
+            result = MctsSearch(options).run(history.board);
+        }
+        std::cout << result.move.x << ' ' << result.move.y << std::endl;
+        if (stats) {
+            const double elapsed = std::chrono::duration<double, std::milli>(
+                Clock::now() - start).count();
+            std::cerr << "{\"seed\":" << options.seed
+                      << ",\"simulations\":" << result.simulations
+                      << ",\"rollout_moves\":" << result.rolloutMoves
+                      << ",\"nodes\":" << result.nodes
+                      << ",\"elapsed_ms\":" << elapsed << "}\n";
+        }
+        return 0;
+    }
 
 private:
-    bool isFirstPlayer = false;     // true为红方（连接上下边界），false为蓝方（连接左右边界）
-    int board[kBoardSize][kBoardSize] = {};  // 我方 1，对方 -1，无子0
-    int dx[6] = {-1, -1, 0, 1, 1, 0}, dy[6] = {0, 1, 1, 0, -1, -1};  // 方向向量
+    static bool readNumber(const std::string& text, std::uint64_t& value) {
+        if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
+            return false;
+        value = 0;
+        for (char ch : text) {
+            const unsigned digit = ch - '0';
+            if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10)
+                return false;
+            value = value * 10 + digit;
+        }
+        return true;
+    }
 
-
-    int simulations = 0;
-
-    class MCTNode {
-    public:
-        MCTNode(Bot&, int[][kBoardSize], Position, MCTNode*);
-        ~MCTNode() { for (auto* child : children) delete child; }
-        MCTNode(const MCTNode&) = delete;
-        MCTNode& operator=(const MCTNode&) = delete;
-        MCTNode* selectChild();
-        void expand();
-        void rollout();
-        Position bestMove();
-
-        vector<MCTNode*>& childrenView();
-        double& visits();
-
-    private:
-        void backpropagate(int);
-        int availableMoves(int avail_x[], int avail_y[]);
-        void copyBoard(int [][kBoardSize]);
-        void updateUcb();
-        bool redHasWon(int board[][kBoardSize]);
-
-        Bot& bot;
-        MCTNode* parent;
-        vector<MCTNode*> children;
-        Position decision;
-        int boardSnapshot[kBoardSize][kBoardSize];  //每个节点存一个棋盘
-        double wins;  //ucb v
-        double visitCount;     //ucb visitCount;
-        double ucb;
-    };
-
-    bool avail(int x, int y) const;
-    Position chooseHeuristicMove(int n, int x, int y) const;
+    static int usage() {
+        std::cerr << "Usage: hexbot [--seed N] [--simulations N] [--time-ms N] [--stats]\n";
+        return 1;
+    }
 };
 
+}  // namespace hex
 
-vector<Bot::MCTNode*>& Bot::MCTNode::childrenView() {
-    return this->children;
+#ifndef HEX_NO_MAIN
+int main(int argc, char** argv) {
+    return hex::Bot().run(argc, argv);
 }
-
-double& Bot::MCTNode::visits() {
-    return this->visitCount;
-}
-
-Bot::MCTNode::MCTNode(Bot& owner, int b[][kBoardSize], Position pos, MCTNode* p)
-    :bot(owner), parent(p), decision(pos), wins(0), visitCount(0), ucb(INT_MAX) {
-    memcpy(boardSnapshot, b, sizeof(int) * kBoardSize * kBoardSize);
-}
-
-// 扩展（模拟走子）
-// 在该棋盘状态下随机走子，填满棋盘后判断胜负，反向更新参数
-void Bot::MCTNode::rollout()
-{
-    int copy[kBoardSize][kBoardSize];
-    copyBoard(copy);
-
-    int avail_x[kBoardSize * kBoardSize], avail_y[kBoardSize * kBoardSize];
-    int cnt = availableMoves(avail_x, avail_y);
-
-    // Preserve the original rollout policy: the opponent moves first.
-    int turn = -1;
-    while(cnt){
-        int rand_pos = rand() % cnt;
-        int select_x = avail_x[rand_pos];
-        int select_y = avail_y[rand_pos];
-
-        copy[select_x][select_y] = turn;
-        turn = -turn;
-
-        swap(avail_x[cnt - 1], avail_x[rand_pos]);
-        swap(avail_y[cnt - 1], avail_y[rand_pos]);
-
-        cnt--;
-    }
-
-    bool redWin = redHasWon(copy);
-    int score = (redWin ^ bot.isFirstPlayer) ? 0 : 1;   // redWin和isFirstPlayer相同表示我方胜出
-
-    backpropagate(score);
-}
-
-// 将结果反向传播，更新参数
-void Bot::MCTNode::backpropagate(int v)
-{
-    bot.simulations++;
-    MCTNode* node=this;
-    while(node){
-        node->wins+=v;
-        node->visitCount++;
-        node=node->parent;
-    }
-}
-
-// 判断先手（红方）是否获胜
-bool Bot::MCTNode::redHasWon(int board[][kBoardSize])
-{
-    int redValue = bot.isFirstPlayer ? 1 : -1;   // 判断红方是board[][]中值为1的点还是-1的点
-
-    bool st[kBoardSize][kBoardSize] = {};
-    queue<Position> q;
-    for (int i = 0; i < kBoardSize; ++i)
-        if (board[0][i] == redValue)
-            q.push({0, i}), st[0][i] = true;
-
-    while (!q.empty()) {
-        auto t = q.front(); q.pop();
-        int x = t.x, y = t.y;
-        if (x == kBoardSize - 1) return true;
-        for (int i = 0; i < 6; ++i) {
-            int a = x + bot.dx[i], b = y + bot.dy[i];
-            if (a < 0 || a >= kBoardSize || b < 0 || b >= kBoardSize || st[a][b]) continue;
-            if (board[a][b] != redValue) continue;
-            q.push({a, b});
-            st[a][b] = true;
-        }
-    }
-
-    return false;
-}
-
-
-
-void Bot::MCTNode::expand()
-{
-    int avail_x[kBoardSize * kBoardSize], avail_y[kBoardSize * kBoardSize];
-    int cnt = availableMoves(avail_x, avail_y);
-
-    for(int i = 0; i < cnt; i++){
-        int x = avail_x[i], y = avail_y[i];
-        MCTNode* c = new MCTNode(bot, boardSnapshot, {x, y}, this);
-        // Preserve the original expansion policy at every depth.
-        c->boardSnapshot[x][y] = 1;
-        children.push_back(c);
-    }
-    if (cnt == 0) { rollout(); return; }
-    int k = rand()%cnt;
-    children[k]->rollout();
-}
-
-// 返回 UCB 最大的孩子节点
-Bot::MCTNode* Bot::MCTNode::selectChild()
-{
-    for (auto &child : this->children)
-        if (child->visits() != 0)
-            child->updateUcb();
-
-    MCTNode* maxUCBChild = children[0];
-    for (auto &child : this->children)
-        if (child->ucb > maxUCBChild->ucb)
-            maxUCBChild = child;
-
-    return maxUCBChild;
-}
-
-// 得到当前棋局可走的合法位置表， 并返回个数
-int Bot::MCTNode::availableMoves(int avail_x[], int avail_y[])
-{
-    int cnt = 0;
-    for (int i = 0; i < kBoardSize; i++)
-        for (int j = 0; j < kBoardSize; j++)
-            if (boardSnapshot[i][j] == 0) {
-                avail_x[cnt] = i;
-                avail_y[cnt] = j;
-                cnt++;
-            }
-    return cnt;
-}
-
-void Bot::MCTNode::copyBoard(int copy[][kBoardSize]) {
-    memcpy(copy, boardSnapshot, sizeof(int) * kBoardSize * kBoardSize);
-}
-
-void Bot::MCTNode::updateUcb() {
-    this->ucb = wins / visitCount + kExploration * sqrt(log(bot.simulations) / visitCount);
-}
-
-
-Position Bot::MCTNode::bestMove()
-{
-    if (children.empty()) {
-        int xs[kBoardSize * kBoardSize], ys[kBoardSize * kBoardSize];
-        return availableMoves(xs, ys) ? Position{xs[0], ys[0]} : Position{-1, -1};
-    }
-    MCTNode* optimalChild = children[0];
-    for (auto &child : children)
-        if (child->visitCount > optimalChild->visitCount)
-            optimalChild = child;
-
-    return optimalChild->decision;
-}
-
-bool Bot::avail(int x, int y) const {
-    if (x >= 0 && x < kBoardSize && y >= 0 && y < kBoardSize && !board[x][y]) return true;
-    return false;
-}
-
-Position Bot::chooseHeuristicMove(int n, int x, int y) const {
-    if (!isFirstPlayer && n == 1) return {7, 3};
-
-    if (isFirstPlayer)
-    {
-        if (x == 1 && y == 8 && board[2][8] == 1 && avail(0, 10) && avail(1, 9) && avail(1, 10))
-            return {1, 9};
-
-        if (x == 9 && y == 2 && board[8][2] == 1 && avail(9, 0) && avail(9, 1) && avail(10, 0))
-            return {9, 1};
-
-        if (y == kBoardSize - 3 && x != 0) {
-            int attack = 0;
-            attack=attack-board[x][y-1]-board[x+1][y-1]-board[x+1][y-2];
-            if (!board[x][y + 1] && !board[x - 1][y + 1] && !board[x - 1][y + 2] && attack >= 1)
-                return {x - 1, y + 2};
-        }
-        if (y == 2 && x != kBoardSize - 1) {
-            int attack = 0;
-            attack=attack-board[x][y+1]-board[x-1][y+1]-board[x-1][y+2];
-            if (!board[x][y - 1] && !board[x + 1][y - 1] && !board[x + 1][y - 2]&& attack >= 1)
-                return {x + 1, y - 2};
-        }
-
-        if (y == kBoardSize - 4 && x != 0 && x != 1)
-        {
-            int point = 0;
-            point += board[x][y - 1] + board[x + 1][y + 1] + board[x + 1][y - 2];
-            if (avail(x - 1, y + 1) && avail(x, y + 1) && avail(x - 1, y + 2)
-            && avail(x - 1, y + 3) && avail(x - 2, y + 3) && point < 0)
-                return {x - 1, y + 2};
-        }
-
-        if (y == 3 && x != kBoardSize - 1 && x != kBoardSize - 2)
-        {
-            int point = 0;
-            point += board[x][y + 1] + board[x - 1][y + 1] + board[x - 1][y + 2];
-            if (avail(x + 1, y - 1) && avail(x, y - 1) && avail(x + 1, y - 2)
-            && avail(x + 1, y - 3) && avail(x + 2, y - 3) && point < 0)
-                return {x + 1,y - 2};
-        }
-
-        //对方拦堵
-        if (x == kBoardSize - 1 && y != kBoardSize - 1 && board[x - 2][y + 1] == 1)
-        {
-            if (avail(x, y - 1) && avail(x, y - 2) && avail(x - 1, y)
-            && avail(x - 1, y - 1) && avail(x - 2, y))
-                return {x - 1, y - 1};
-        else if (avail(x, y + 1) && avail(x, y + 2) && avail(x - 1, y + 1)
-            && avail(x - 1, y + 2), avail(x - 2, y + 2))
-                return {x - 1, y + 2};
-        }
-        if (x == 0 && y != 0 && board[x + 2][y - 1] == 1)
-        {
-            if (avail(x, y - 1) && avail(x, y - 2) && avail(x + 1, y - 1)
-            && avail(x + 1, y - 2) && avail(x + 2, y - 2))
-                return {x + 1, y - 2};
-        else if (avail(x, y + 1) && avail(x, y + 2) && avail(x + 1, y)
-            && avail(x + 1, y + 1) && avail(x + 2, y))
-                return {x + 1, y + 1};
-        }
-    }
-
-    else
-    {
-        if (x == 2 && y == 9 && board[2][8] == 1 && avail(0, 10) && avail(1, 9) && avail(1, 10))
-            return {1, 9};
-
-        if (x == 8 && y == 1 && board[8][2] == 1 && avail(9, 0) && avail(9, 1) && avail(10, 0))
-            return {9, 1};
-        if (x == kBoardSize - 3 && y != 0){
-            int attack = 0;
-            attack=attack-board[x-1][y]-board[x-1][y+1]-board[x-2][y+1];
-            if (!board[x + 1][y] && !board[x + 1][y - 1] && !board[x + 2][y - 1] && attack >= 1)
-                return {x + 2, y - 1};
-        }
-        if (x == 2 && y != kBoardSize - 1){
-            int attack = 0;
-            attack=attack-board[x+1][y-1]-board[x+1][y]-board[x+2][y-1];
-            if (!board[x - 1][y] && !board[x - 1][y + 1] && !board[x - 2][y + 1] && attack >= 1)
-                return {x - 2, y + 1};
-        }
-        if (x == kBoardSize - 4 && y != 0 && y != -1)
-        {
-            int point = 0;
-            point += board[x - 1][y] + board[x - 1][y + 1] + board[x - 2][y + 1];
-            if (avail(x + 1, y - 1) && avail(x + 1, y) && avail(x + 2, y - 1)
-            && avail(x + 3, y - 1) && avail(x + 3, y - 2) && point < 0)
-                return {x + 2, y - 1};
-        }
-
-        if (x == 3 && y != kBoardSize - 1 && y != kBoardSize - 2)
-        {
-            int point = 0;
-            point += board[x + 1][y] + board[x + 1][y - 1] + board[x + 2][y - 1];
-            if (avail(x - 1, y + 1) && avail(x - 1, y) && avail(x - 2, y + 1)
-            && avail(x - 3, y + 1) && avail(x - 3, y + 2) && point < 0)
-                return {x - 2, y + 1};
-        }
-
-        //对方拦堵
-        if (y == kBoardSize - 1 && x != kBoardSize - 1 && board[x + 1][y - 2] == 1)
-        {
-            if (avail(x, y - 1) && avail(x, y - 2) && avail(x - 1, y)
-            && avail(x - 1, y - 1) && avail(x - 2, y))
-                return {x - 1, y - 1};
-        else if (avail(x + 1, y) && avail(x + 1, y - 1) && avail(x + 2, y)
-            && avail(x + 2, y - 1), avail(x + 2, y - 2))
-                return {x + 2, y - 1};
-        }
-        if (y == 0 && x != 0 && board[x - 1][y + 2] == 1)
-        {
-            if (avail(x - 1, y) && avail(x - 2, y) && avail(x - 1, y + 1)
-            && avail(x - 2, y + 1) && avail(x + 3, y + 2))
-                return {x - 2, y + 1};
-        else if (avail(x, y + 1) && avail(x, y + 2) && avail(x + 1, y)
-            && avail(x + 1, y + 1) && avail(x + 2, y))
-                return {x + 1, y + 1};
-        }
-    }
-    return {-1, -1};
-}
-
-int Bot::run()
-{
-#ifndef _BOTZONE_ONLINE
-    freopen("in.txt", "r", stdin);
-    freopen("out.txt", "w", stdout);
-#endif // _BOTZONE_ONLINE
-
-    const clock_t start = clock();
-    const clock_t timeout = static_cast<clock_t>(kTimeLimit * CLOCKS_PER_SEC);
-    int x, y, n;//记录目前棋盘有几个子
-    //恢复目前的棋盘信息
-    if (!(cin >> n) || n < 1) return 1;
-    for (int i = 0; i < n - 1; i++){
-        cin >> x >> y; if (x != -1) board[x][y] = -1;   //对方
-        cin >> x >> y; if (x != -1) board[x][y] = 1;    //我方
-    }
-    cin >> x >> y;  if (x != -1) board[x][y] = -1;  //对方
-    else {
-        cout << 1 << ' ' << 2 << endl;          //限制先手
-        return 0;
-    }
-    //此时board[][]里存储的就是当前棋盘的所有棋子信息,x和y存的是对方最近一步下的棋
-
-    if(board[1][2] == 1) isFirstPlayer= true; // 我方为红方
-
-    // 启发式规则
-    Position herPos = chooseHeuristicMove(n, x, y);
-    if (herPos.x != -1 && herPos.y != -1) {
-        cout << herPos.x << ' ' << herPos.y << endl;
-        return 0;
-    }
-
-
-    srand(time(0));
-    MCTNode root(*this, board, {-1, -1}, nullptr);
-    MCTNode* gameRoot = &root;
-
-    // Monte Carlo Tree Search
-    while(clock() - start < timeout)
-    {
-        MCTNode *curNode = gameRoot;
-        while (curNode->childrenView().size() > 0) curNode = curNode->selectChild();
-        if (curNode->visits() <= kExpansionThreshold) curNode->rollout();
-        else curNode->expand();
-    }
-
-    Position bestAction= gameRoot->bestMove();
-    cout << bestAction.x << ' ' << bestAction.y << endl;
-
-
-
-    return 0;
-}
-
-} // namespace hex
-
-int main() {
-    hex::Bot bot;
-    return bot.run();
-}
+#endif
